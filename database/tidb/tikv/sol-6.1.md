@@ -1,0 +1,318 @@
+Thanks—I’ll use that repository, trace the main request and storage paths, and draw source-linked diagrams pinned to a commit.
+The connected Sourcegraph index doesn’t have this repository, so I’m switching to public GitHub sources. I’ll distinguish the classic `raftstore` path from `raftstore-v2` rather than mix the two implementations.
+The source shows two distinct storage paths: classic `RaftKv` (the default in this snapshot) and tablet-based `RaftKv2`. It also shows that Raft-log persistence and committed-entry application can overlap, so the diagrams will show those as separate pipelines—not a single serial chain.
+Yes—I traced the main paths in [`tikv/tikv`](https://github.com/tikv/tikv) and mapped them below at the **Rust module, type, and function level**.
+
+**Source snapshot:** [`2c38416a1ff5`](https://github.com/tikv/tikv/commit/2c38416a1ff57dc9eddaf627d862d4295e3a5347), reported by GitHub as `master` HEAD, dated November 24, 2026—not the older TiKV 3.0 implementation. This is static source analysis, not a runtime trace.
+
+The most useful mental model is:
+
+> **RPC service → transaction/read execution → replicated-engine adapter → per-Region Raft → local storage engines.**
+
+Importantly, the repository contains **two implementations**: classic `RaftKv` and tablet-based `RaftKv2`. The detailed request diagrams below describe the **classic path**; the final diagram separates the two.
+
+## 1. Overall source-level architecture
+
+```mermaid
+flowchart TB
+    Client["TiDB / TiKV client<br/>Cross-Region transaction coordination"]
+    PD["Placement Driver<br/>External control-plane service"]
+    Remote["Other TiKV stores<br/>Region replicas"]
+
+    subgraph TiKV["One TiKV process — classic RaftKv"]
+        Service["gRPC Service<br/>src/server/service/kv.rs"]
+
+        Storage["Storage&lt;E, L, F&gt;<br/>src/storage/mod.rs"]
+        Copr["coprocessor::Endpoint&lt;E&gt;<br/>src/coprocessor/endpoint.rs"]
+
+        Scheduler["TxnScheduler<br/>txn/scheduler.rs<br/>Latches + transaction commands"]
+        Reads["Storage read pool<br/>SnapshotStore / PointGetter"]
+
+        Adapter["RaftKv<br/>src/server/raftkv/mod.rs<br/>Replicated Engine implementation"]
+        LocalReader["LocalReader<br/>Lease / read-policy checks"]
+        Router["Raftstore router<br/>Region-addressed dispatch"]
+
+        Peer["Peer FSMs + Peer<br/>One replica state machine per Region"]
+        Apply["Apply FSMs<br/>Execute committed commands"]
+        Writer["Async I/O workers<br/>Persist Raft Ready data"]
+        PDWorker["PD worker<br/>Region heartbeat tasks"]
+
+        KVDB[("KV RocksDB<br/>MVCC data + apply metadata")]
+        LogDB[("Raft log engine<br/>Raft entries + state")]
+    end
+
+    Client --> Service
+    Service -->|"KV operations"| Storage
+    Service -->|"Coprocessor operations"| Copr
+
+    Storage -->|"Transactional writes"| Scheduler
+    Storage -->|"Reads"| Reads
+    Scheduler -->|"Engine writes / snapshots"| Adapter
+    Reads -->|"Engine snapshots"| Adapter
+    Copr -->|"Engine snapshots"| Adapter
+
+    Adapter -->|"Write command"| Router
+    Adapter -->|"Snapshot request"| LocalReader
+    LocalReader -->|"Eligible local read"| KVDB
+    LocalReader -->|"Fallback"| Router
+    Router --> Peer
+
+    Peer <-->|"Raft transport"| Remote
+    Peer -->|"Committed entries"| Apply
+    Peer -->|"Ready persistence tasks"| Writer
+    Apply --> KVDB
+    Writer --> LogDB
+
+    Peer --> PDWorker
+    PDWorker -->|"Region heartbeats"| PD
+```
+
+**How to read this:**
+
+- `Storage` implements KV/transaction behavior; it does **not** directly mutate RocksDB for replicated writes.
+- `RaftKv` is the adapter between the generic storage engine interface and raftstore.
+- The coprocessor endpoint is a **parallel consumer of engine snapshots**, not a layer underneath every KV request.
+- A **Region** is a shard and Raft group. A **Peer** is one replica of that Region.
+- PD is not a synchronous hop in every KV operation.
+
+**Source:** [service](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/src/server/service/kv.rs), [storage](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/src/storage/mod.rs), [classic peer](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/components/raftstore/src/store/peer.rs), [coprocessor endpoint](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/src/coprocessor/endpoint.rs).
+
+## 2. Transactional write: from RPC to replicated mutations
+
+This follows a transaction command such as `kv_prewrite` or `kv_commit`.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as TiDB / client
+    participant RPC as gRPC Service
+    participant S as Storage
+    participant T as TxnScheduler
+    participant CMD as Transaction command
+    participant E as RaftKv
+    participant R as Raftstore
+
+    C->>RPC: kv_prewrite / kv_commit
+    RPC->>RPC: future_prewrite / future_commit
+    Note over RPC: Generated by txn_command_future!
+
+    RPC->>S: sched_txn_command(cmd, callback)
+    S->>T: run_cmd(...)
+    T->>T: schedule_command → Latches::acquire
+    Note over T: Wait if another task owns conflicting latches
+
+    T->>T: execute(...)
+    T->>E: kv::snapshot(...)
+    E-->>T: Region snapshot
+
+    T->>T: process → process_write → handle_task
+    T->>CMD: task.process_write(snapshot, WriteContext)
+    CMD-->>T: WriteResult containing MVCC modifications
+
+    T->>T: handle_async_write(...)
+    T->>E: async_write(WriteData, subscribed events, on_applied)
+    E->>E: Build RaftCmdRequest
+    E->>R: router.send_command(..., StoreCallback::write_ext)
+
+    R-->>E: Proposed / committed events when subscribed
+    E-->>T: Optional early-response events
+
+    R-->>E: Apply response
+    E-->>T: WriteEvent::Finished(result)
+    T->>T: on_write_finished → release_latches
+    T-->>RPC: Complete callback if not answered early
+    RPC-->>C: Response
+```
+
+### Two important distinctions
+
+**Scheduler latches are not transaction locks.**
+
+- **Latches** serialize conflicting tasks inside this TiKV process.
+- **MVCC locks** are transaction state represented through the storage machinery.
+- Pessimistic locking also has specialized in-memory paths; not every lock operation follows the ordinary persistent-write case.
+
+**“Response” does not always mean “waited for final apply.”**
+
+The scheduler supports early responses for particular modes:
+
+| Event | Example use | Final cleanup |
+|---|---|---|
+| Proposed | Pipelined pessimistic locking | Continues until terminal completion |
+| Committed | Async-apply prewrite | Continues until terminal completion |
+| Finished | Terminal engine-write result | Scheduler completes bookkeeping and releases latches |
+
+The diagram shows the write-producing path; validation failures, empty writes, and special in-memory cases can exit earlier.
+
+**Source:** [RPC dispatch and generated futures](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/src/server/service/kv.rs), [transaction scheduler](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/src/storage/txn/scheduler.rs), [RaftKv callbacks and routing](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/src/server/raftkv/mod.rs).
+
+## 3. Raft internals: replication, persistence, and apply
+
+This is the most important lower-level distinction: **Raft-log persistence and state-machine application are separate, overlapping pipelines.**
+
+```mermaid
+flowchart TB
+    Cmd["Region-addressed Raft command"]
+    Propose["PeerFsmDelegate<br/>propose_raft_command_internal"]
+    PeerPropose["Peer::propose<br/>Track proposal callback by term / index"]
+    Raft["Raft state machine<br/>Messages, quorum progress, Ready"]
+
+    Ready["Peer::handle_raft_ready_append"]
+
+    subgraph Persist["Raft Ready persistence pipeline"]
+        Build["PeerStorage::handle_raft_ready<br/>Build persistence task"]
+        Route["WriteRouter::send_write_msg"]
+        Write["Async I/O Worker::write_to_db"]
+        Log[("Raft entries / state")]
+        Ack["PersistedNotifier::notify<br/>PeerMsg::Persisted"]
+        Persisted["Peer::on_persist_ready"]
+    end
+
+    subgraph ApplyPath["Committed-entry apply pipeline"]
+        Committed["Peer::handle_raft_committed_entries"]
+        Task["ApplyTask::apply"]
+        Apply["ApplyFsm / ApplyDelegate<br/>Execute entries in order"]
+        Batch["KV write batch<br/>Mutations + apply state"]
+        KV[("KV engine")]
+        Callback["Ordinary apply response callback"]
+    end
+
+    Network["Other Region replicas"]
+
+    Cmd --> Propose --> PeerPropose --> Raft
+    Raft <-->|"Raft messages"| Network
+    Raft --> Ready
+
+    Ready --> Build --> Route --> Write --> Log
+    Write --> Ack --> Persisted
+    Persisted -->|"Advance persistence bookkeeping"| Raft
+
+    Ready -->|"Committed entries in Ready"| Committed
+    Committed --> Task --> Apply --> Batch --> KV
+    KV -->|"Configured engine write completes"| Callback
+```
+
+### Ordering guarantees—and what not to infer
+
+- Entries reach the apply pipeline **after Raft commitment**.
+- The code can schedule committed entries for application **before this replica’s corresponding asynchronous persistence completion**. It explicitly measures apply-ahead-of-persist.
+- Therefore, a strict diagram saying “local Raft fsync → commit → apply” would misrepresent the implementation.
+- The ordinary apply callback follows completion of the configured KV-engine batch write. That is **not an unconditional claim that every applied batch performs its own fsync**.
+- Peer and apply FSMs are batched across worker pools—not one OS thread per Region.
+
+**Source:** [Peer Ready handling](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/components/raftstore/src/store/peer.rs), [peer FSM](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/components/raftstore/src/store/fsm/peer.rs), [async writer](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/components/raftstore/src/store/async_io/write.rs), [apply FSM](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/components/raftstore/src/store/fsm/apply.rs).
+
+## 4. Read path: consistency gate first, MVCC lookup second
+
+An ordinary transactional point read does **not** become a replicated Raft log entry.
+
+```mermaid
+flowchart TB
+    RPC["kv_get"]
+    Future["future_get"]
+    Storage["Storage::get_entry"]
+    Pool["Storage read pool"]
+    Snap["RaftKv::async_snapshot<br/>Build CmdType::Snap"]
+    Router["LocalReadRouter::read"]
+    Check{"Local read eligible?<br/>Identity, term, lease, policy"}
+
+    Local["LocalReader<br/>Validated leader-lease read"]
+    Fallback["Redirect to raftstore<br/>ReadIndex / peer read handling"]
+    Safe["Wait for required read-safety<br/>and applied-index conditions"]
+
+    Snapshot["Region-scoped engine snapshot"]
+    Store["SnapshotStore::get_entry"]
+    Getter["PointGetter<br/>MVCC visibility + lock checks"]
+    Data[("KV engine<br/>write / lock / default CFs")]
+    Response["Value or read error"]
+
+    RPC --> Future --> Storage --> Pool --> Snap --> Router --> Check
+    Check -->|"Eligible"| Local
+    Check -->|"Needs raftstore handling"| Fallback
+    Fallback --> Safe
+    Local --> Snapshot
+    Safe --> Snapshot
+    Snapshot --> Store --> Getter
+    Getter --> Data
+    Data --> Response
+```
+
+There are **two different correctness questions** here:
+
+1. **Is this replica sufficiently current to serve the request?**  
+   Handled through local-read eligibility, lease checks, and raftstore/ReadIndex mechanisms.
+
+2. **Which version is visible at the transaction’s timestamp?**  
+   Handled by snapshot-based MVCC lookup.
+
+The actual ordinary point-read helper is `PointGetter`; it would be misleading to label every read as a direct call to `MvccReader`.
+
+This diagram omits specialized stale-read, replica-read, and batched-read branches.
+
+**Source:** [`Storage::get_entry`](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/src/storage/mod.rs#L605-L701), [snapshot routing](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/src/server/raftkv/mod.rs#L693-L771), [local-read implementation](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/components/raftstore/src/store/worker/read.rs), [`SnapshotStore`](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/src/storage/txn/store.rs#L318-L334).
+
+## 5. Classic `RaftKv` versus tablet-based `RaftKv2`
+
+These are alternative startup paths, not two stages in one request.
+
+```mermaid
+flowchart TB
+    Main["cmd/tikv-server/src/main.rs"]
+    Config{"Validated storage.engine"}
+
+    subgraph Classic["Classic path"]
+        Server1["server::server::run_tikv"]
+        Storage1["Storage backed by RaftKv"]
+        Node1["MultiRaftServer<br/>components/raftstore"]
+        Shared[("Shared KV RocksDB<br/>Region key ranges")]
+        Logs1[("Raft log backend<br/>RaftLogEngine or legacy RaftDB")]
+    end
+
+    subgraph V2["Partitioned / tablet path"]
+        Server2["server::server2::run_tikv"]
+        Storage2["Storage backed by RaftKv2"]
+        Node2["NodeV2<br/>components/raftstore-v2"]
+        Registry["TabletRegistry"]
+        Tablets[("Region-associated RocksDB tablets<br/>data-dir/tablets")]
+        Logs2[("RaftLogEngine<br/>Required by v2 validation")]
+    end
+
+    Main --> Config
+    Config -->|"raft-kv — configured default"| Server1
+    Config -->|"partitioned-raft-kv"| Server2
+
+    Server1 --> Storage1 --> Node1
+    Node1 --> Shared
+    Node1 --> Logs1
+
+    Server2 --> Storage2 --> Node2
+    Node2 --> Registry --> Tablets
+    Node2 --> Logs2
+```
+
+The key architectural change is **shared KV-engine storage versus tablet-managed KV-engine storage**. Both still expose the generic engine interface to the upper storage layer.
+
+A configuration nuance: `RaftKv` is the declared default, but startup validation also examines existing on-disk layout. The diagram should not be interpreted as a supported procedure for switching an existing store merely by changing a setting.
+
+**Source:** [binary dispatch](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/cmd/tikv-server/src/main.rs), [engine configuration](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/src/storage/config.rs), [classic server wiring](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/components/server/src/server.rs), [v2 server wiring](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/components/server/src/server2.rs), [configuration validation](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/src/config/mod.rs).
+
+## 6. How transaction commands map to RocksDB data
+
+For an **ordinary optimistic two-phase-commit Put**, the command code produces these mutations before handing them to the replicated write path:
+
+| Phase | Column family | Logical change |
+|---|---|---|
+| Prewrite | `default` | Store a non-short value under `(key, start_ts)` |
+| Prewrite | `lock` | Store the transaction lock under `key` |
+| Commit | `write` | Store a write record under `(key, commit_ts)`, referring to `start_ts` |
+| Commit | `lock` | Delete the transaction lock |
+
+**Short-value exception:** a short value is embedded in the prewrite lock and then in the committed write record, avoiding a separate `default` value record.
+
+The relevant source boundary is:
+
+- Command orchestration: [`commands/prewrite.rs`](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/src/storage/txn/commands/prewrite.rs) and [`commands/commit.rs`](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/src/storage/txn/commands/commit.rs).
+- Per-key behavior: [`actions/prewrite.rs`](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/src/storage/txn/actions/prewrite.rs) and [`actions/commit.rs`](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/src/storage/txn/actions/commit.rs).
+- Mutation construction: [`MvccTxn::put_value`, `put_lock`, `put_write`, and `unlock_key`](https://github.com/tikv/tikv/blob/2c38416a1ff57dc9eddaf627d862d4295e3a5347/src/storage/mvcc/txn.rs).
+
+**Bottom line:** TiKV separates **transaction semantics**, **replication**, and **local persistence**. Understanding the interfaces between `TxnScheduler`, `RaftKv`, `Peer`, and `ApplyFsm` explains much more of the source than treating TiKV as simply “RocksDB plus Raft.”
