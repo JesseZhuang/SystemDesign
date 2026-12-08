@@ -15,6 +15,12 @@ The stream has four talks between the host's opening (20:04) and closing (117:03
 | 3 | [Plaud: MySQL to TiDB and an agent platform](03-plaud.md) | Yizhao Xu, head of AI, Plaud | 71:46–93:13 |
 | 4 | [Deployment options and the agentic data platform](04-patrick-bossman-products.md) | Patrick Bossman, PingCAP | 93:26–116:52 |
 
+## Additional SCaiLE 2026 session
+
+This separately recorded session is not part of the morning live stream above.
+
+- [Pinterest runs TiDB at fleet scale](05-pinterest-tidb-fleet-scale.md) — transcript time 00:03–24:23.
+
 The deep-dive sessions Max mentioned (Sunny Bains, chief architect, and the field CTO) are not in this recording.
 
 ## Main takeaways for a large self-managed fleet
